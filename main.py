@@ -1,10 +1,12 @@
-import os, uuid, time, shutil, cv2, numpy as np
+import os, uuid, time, shutil, threading, cv2, numpy as np
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, File, UploadFile, HTTPException, BackgroundTasks, Query
-from fastapi.responses import JSONResponse, HTMLResponse
+from fastapi.responses import JSONResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 
 BASE_DIR = Path(__file__).resolve().parent
 MODEL_DIR = Path(os.getenv("MODEL_DIR", BASE_DIR / "models"))
@@ -21,6 +23,11 @@ MODEL_CONF = float(os.getenv("MODEL_CONF", "0.25"))
 MODEL_IMGSZ = int(os.getenv("MODEL_IMGSZ", "640"))
 MODEL_DEVICE = os.getenv("MODEL_DEVICE", "").strip()
 FRAME_MAX_EDGE = int(os.getenv("FRAME_MAX_EDGE", "640"))
+LIVE_SAMPLE_FPS = float(os.getenv("LIVE_SAMPLE_FPS", "2"))
+LIVE_SESSION_TIMEOUT_SEC = int(os.getenv("LIVE_SESSION_TIMEOUT_SEC", "60"))
+LIVE_RECONNECT_DELAY_MS = int(os.getenv("LIVE_RECONNECT_DELAY_MS", "500"))
+LIVE_MAX_CONSECUTIVE_ERRORS = int(os.getenv("LIVE_MAX_CONSECUTIVE_ERRORS", "30"))
+LIVE_FRAME_MAX_EDGE = int(os.getenv("LIVE_FRAME_MAX_EDGE", str(FRAME_MAX_EDGE)))
 
 MODELS = [
     {
@@ -158,15 +165,21 @@ def _draw(img, pred, model_id):
     if not info:
         return out
     colors = info["colors"]
+    
+    # Dynamic scaling based on image resolution
+    h, w = img.shape[:2]
+    thickness = max(2, int(max(h, w) / 400))
+    font_scale = max(0.55, max(h, w) / 1200)
+    
     for box in pred.get("boxes", []):
         x1, y1, x2, y2 = box["bbox"]
         cls, conf = box["class"], box["confidence"]
         color = colors.get(cls, (200, 200, 200))
-        cv2.rectangle(out, (x1, y1), (x2, y2), color, 2)
-        (tw, th), _ = cv2.getTextSize(f"{cls} {conf:.0%}", cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1)
+        cv2.rectangle(out, (x1, y1), (x2, y2), color, thickness)
+        (tw, th), _ = cv2.getTextSize(f"{cls} {conf:.0%}", cv2.FONT_HERSHEY_SIMPLEX, font_scale, max(1, thickness - 1))
         cv2.rectangle(out, (x1, y1 - th - 8), (x1 + tw + 8, y1), color, -1)
         cv2.putText(out, f"{cls} {conf:.0%}", (x1 + 4, y1 - 4),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA)
+                    cv2.FONT_HERSHEY_SIMPLEX, font_scale, (255, 255, 255), max(1, thickness - 1), cv2.LINE_AA)
     return out
 
 def _remove(path):
@@ -174,6 +187,147 @@ def _remove(path):
         Path(path).unlink(missing_ok=True)
     except Exception:
         pass
+
+def _now_iso():
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+class LiveSessionStartRequest(BaseModel):
+    stream_url: str
+    model_id: str = "potato"
+
+class LiveSessionStopRequest(BaseModel):
+    session_id: str
+
+_live_lock = threading.RLock()
+_live_sessions = {}
+
+def _public_live_session(session):
+    return {
+        "session_id": session["session_id"],
+        "stream_url": session["stream_url"],
+        "model_id": session["model_id"],
+        "status": session["status"],
+        "last_error": session.get("last_error"),
+        "started_at": session["started_at"],
+        "updated_at": session["updated_at"],
+        "frames_processed": session["frames_processed"],
+        "captured_at": session.get("captured_at"),
+    }
+
+def _set_live_error(session_id, message):
+    with _live_lock:
+        session = _live_sessions.get(session_id)
+        if not session:
+            return
+        session["status"] = "error"
+        session["last_error"] = message
+        session["updated_at"] = _now_iso()
+
+def _live_worker(session_id):
+    cap = None
+    try:
+        with _live_lock:
+            session = _live_sessions.get(session_id)
+            if not session:
+                return
+            stream_url = session["stream_url"]
+            model_id = session["model_id"]
+            stop_event = session["stop_event"]
+
+        info = _get_model_info(model_id)
+        cap = cv2.VideoCapture(stream_url)
+        if not cap.isOpened():
+            _set_live_error(session_id, f"Could not open RTMP stream: {stream_url}")
+            return
+
+        last_infer = 0.0
+        last_frame = time.time()
+        consecutive_errors = 0
+        min_interval = 1.0 / max(LIVE_SAMPLE_FPS, 0.1)
+
+        with _live_lock:
+            session = _live_sessions.get(session_id)
+            if session:
+                session["status"] = "running"
+                session["last_error"] = None
+                session["updated_at"] = _now_iso()
+
+        while not stop_event.is_set():
+            ok, frame = cap.read()
+            now = time.time()
+
+            if not ok or frame is None:
+                consecutive_errors += 1
+                if now - last_frame > LIVE_SESSION_TIMEOUT_SEC or consecutive_errors >= LIVE_MAX_CONSECUTIVE_ERRORS:
+                    _set_live_error(session_id, "RTMP stream stopped sending readable frames")
+                    break
+                time.sleep(max(LIVE_RECONNECT_DELAY_MS, 50) / 1000)
+                continue
+
+            consecutive_errors = 0
+            last_frame = now
+            if now - last_infer < min_interval:
+                continue
+            last_infer = now
+
+            frame = _resize_max_edge(frame, LIVE_FRAME_MAX_EDGE)
+            t0 = time.time()
+            pred = _run(frame, model_id, info=info)
+            pred["inference_ms"] = int((time.time() - t0) * 1000)
+            annotated = _draw(frame, pred, model_id)
+            encoded, jpg = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            if not encoded:
+                continue
+
+            captured_at = _now_iso()
+            live_pred = {
+                **pred,
+                "session_id": session_id,
+                "captured_at": captured_at,
+                "stream_status": "running",
+            }
+            with _live_lock:
+                session = _live_sessions.get(session_id)
+                if not session:
+                    break
+                session["status"] = "running"
+                session["last_error"] = None
+                session["last_frame_jpeg"] = jpg.tobytes()
+                session["last_prediction"] = live_pred
+                session["captured_at"] = captured_at
+                session["updated_at"] = captured_at
+                session["frames_processed"] += 1
+    except Exception as exc:
+        _set_live_error(session_id, str(exc))
+    finally:
+        if cap is not None:
+            cap.release()
+        with _live_lock:
+            session = _live_sessions.get(session_id)
+            if session and session["stop_event"].is_set():
+                session["status"] = "stopped"
+                session["updated_at"] = _now_iso()
+
+def _get_live_session(session_id):
+    with _live_lock:
+        session = _live_sessions.get(session_id)
+        if not session:
+            raise HTTPException(404, f"Unknown live session: {session_id}")
+        return session
+
+def _stop_live_session(session_id):
+    session = _get_live_session(session_id)
+    session["stop_event"].set()
+    with _live_lock:
+        session["status"] = "stopped"
+        session["updated_at"] = _now_iso()
+    return session
+
+def _stop_all_live_sessions():
+    with _live_lock:
+        sessions = list(_live_sessions.values())
+    for session in sessions:
+        session["stop_event"].set()
 
 app = FastAPI(title="Potato Disease Detection API", version="2.0")
 origins_env = os.getenv("ALLOWED_ORIGINS", "*")
@@ -195,6 +349,10 @@ async def _load_template():
         print(f"  [OK] loaded template ({len(_INDEX_HTML)} chars)")
     _load_models(strict=not DEMO_MODE)
 
+@app.on_event("shutdown")
+async def _shutdown_live_sessions():
+    _stop_all_live_sessions()
+
 @app.get("/", response_class=HTMLResponse)
 async def root():
     if _INDEX_HTML is None:
@@ -214,6 +372,87 @@ async def list_models():
              "classes": s["meta"]["classes"], "loaded": s["yolo"] is not None, "error": s.get("error")}
             for mid, s in _loaded.items()]
 
+@app.post("/live/session/start")
+async def start_live_session(req: LiveSessionStartRequest):
+    stream_url = req.stream_url.strip()
+    if not stream_url.lower().startswith("rtmp://"):
+        raise HTTPException(400, "stream_url must start with rtmp://")
+    _get_model_info(req.model_id)
+
+    session_id = uuid.uuid4().hex[:10]
+    now = _now_iso()
+    stop_event = threading.Event()
+    session = {
+        "session_id": session_id,
+        "stream_url": stream_url,
+        "model_id": req.model_id,
+        "status": "starting",
+        "last_frame_jpeg": None,
+        "last_prediction": None,
+        "last_error": None,
+        "started_at": now,
+        "updated_at": now,
+        "captured_at": None,
+        "frames_processed": 0,
+        "stop_event": stop_event,
+        "thread": None,
+    }
+    thread = threading.Thread(target=_live_worker, args=(session_id,), daemon=True)
+    session["thread"] = thread
+    with _live_lock:
+        _live_sessions[session_id] = session
+    thread.start()
+    return {
+        "session_id": session_id,
+        "status": "starting",
+        "prediction_url": f"/live/session/{session_id}/prediction",
+        "frame_url": f"/live/session/{session_id}/frame.jpg",
+        "session_url": f"/live/session/{session_id}",
+    }
+
+@app.post("/live/session/stop")
+async def stop_live_session(req: LiveSessionStopRequest):
+    session = _stop_live_session(req.session_id)
+    thread = session.get("thread")
+    if thread and thread.is_alive():
+        thread.join(timeout=2)
+    return {"session_id": req.session_id, "status": "stopped"}
+
+@app.get("/live/session/{session_id}")
+async def get_live_session(session_id: str):
+    return _public_live_session(_get_live_session(session_id))
+
+@app.get("/live/session/{session_id}/prediction")
+async def get_live_prediction(session_id: str):
+    session = _get_live_session(session_id)
+    with _live_lock:
+        pred = session.get("last_prediction")
+        status = session["status"]
+        last_error = session.get("last_error")
+        updated_at = session["updated_at"]
+    if pred:
+        return pred
+    return {
+        "session_id": session_id,
+        "stream_status": status,
+        "captured_at": None,
+        "last_error": last_error,
+        "updated_at": updated_at,
+        "message": "Waiting for the first readable frame",
+    }
+
+@app.get("/live/session/{session_id}/frame.jpg")
+async def get_live_frame(session_id: str):
+    session = _get_live_session(session_id)
+    with _live_lock:
+        jpg = session.get("last_frame_jpeg")
+        status = session["status"]
+        last_error = session.get("last_error")
+    if not jpg:
+        detail = last_error or f"No live frame available yet; session is {status}"
+        raise HTTPException(404, detail)
+    return Response(content=jpg, media_type="image/jpeg")
+
 @app.post("/predict/image")
 async def predict_image(bg: BackgroundTasks, file: UploadFile = File(...),
                         model_id: str = Query("potato")):
@@ -232,7 +471,7 @@ async def predict_image(bg: BackgroundTasks, file: UploadFile = File(...),
     pred = _run(img, model_id)
     ms = int((time.time() - t0) * 1000)
     pred["inference_ms"] = ms
-    cv2.imwrite(str(out_path), _draw(img, pred, model_id))
+    cv2.imwrite(str(out_path), _draw(img, pred, model_id), [cv2.IMWRITE_JPEG_QUALITY, 100])
     bg.add_task(_remove, str(img_path))
     return JSONResponse({"id": uid, "model_id": model_id, "prediction": pred,
                          "inference_ms": ms, "result_url": f"/outputs/{out_path.name}"})
